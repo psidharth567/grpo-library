@@ -87,6 +87,11 @@ Each token visits `y` experts, so the per-expert rank defaults to `rank / y`. Th
 adapter capacity per token equal to `rank`. Override it with `lora.expert_rank` and
 `lora.shared_expert_rank`.
 
+## Small models
+
+Qwen3 up to 4B and Llama 3.2 use one matrix for the embedding and the LM head. For these, the default LoRA
+targets leave that matrix out and cover all other linear layers.
+
 ## Runtime switches
 
 Environment variables that start with `GRPO_` are forwarded to every Ray worker. The main ones:

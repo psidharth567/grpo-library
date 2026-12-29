@@ -15,6 +15,19 @@ from grpo_library.patches.apply import apply_all_patches, install_sitecustomize
 from grpo_library.registry import resolve_model, resolve_model_path
 
 
+def _lora_targets(config: ExperimentConfig) -> str | list[str]:
+    """LoRA targets, without the embedding and LM head for models where the two are tied.
+
+    An adapter on a shared matrix would have to be applied identically by the trainer and by
+    SGLang's released LoRA code, which treats them as separate modules.
+    """
+    targets = config.lora.target_modules
+    spec = resolve_model(config.model.name)
+    if spec is not None and spec.tied_embeddings and targets == "all-linear-and-embedding":
+        return "all-linear"
+    return targets
+
+
 def _fmt_target_modules(value: str | list[str]) -> str:
     if isinstance(value, str):
         return value
@@ -870,7 +883,7 @@ def compute_score(data_source, solution_str, ground_truth, extra_info=None, **kw
             f"actor_rollout_ref.model.enable_gradient_checkpointing={str(config.actor.enable_gradient_checkpointing).lower()}",
             f"actor_rollout_ref.model.lora_rank={config.lora.rank}",
             f"actor_rollout_ref.model.lora_alpha={config.lora.alpha}",
-            f"actor_rollout_ref.model.target_modules={_fmt_target_modules(config.lora.target_modules)}",
+            f"actor_rollout_ref.model.target_modules={_fmt_target_modules(_lora_targets(config))}",
             f"actor_rollout_ref.actor.optim.lr={config.actor.learning_rate}",
             f"actor_rollout_ref.actor.optim.weight_decay={config.actor.weight_decay}",
             f"actor_rollout_ref.actor.optim.lr_scheduler_type={config.actor.lr_scheduler_type}",
@@ -1347,6 +1360,9 @@ def _fused_logprobs_default_ok(config: ExperimentConfig) -> bool:
     except Exception:
         return False
     text = data.get("text_config") or data
+    # Tied models train no LM-head adapter (see _lora_targets), which is what the kernel is for.
+    if text.get("tie_word_embeddings"):
+        return False
     if data.get("model_type") != "qwen3" or "vision_config" in data:
         return False
     if (

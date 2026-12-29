@@ -18,9 +18,64 @@ class ModelSpec:
     lora_merge: bool
     tensor_parallel_size: int
     is_moe: bool
+    # The embedding and LM head share one matrix (small Llama and Qwen3 models).
+    tied_embeddings: bool = False
 
 
 REGISTRY: dict[str, ModelSpec] = {
+    "qwen3-0.6b": ModelSpec(
+        key="qwen3-0.6b",
+        hf_repo="Qwen/Qwen3-0.6B",
+        rollout_engine="sglang",
+        lora_merge=False,
+        tensor_parallel_size=1,
+        is_moe=False,
+        tied_embeddings=True,
+    ),
+    "qwen3-1.7b": ModelSpec(
+        key="qwen3-1.7b",
+        hf_repo="Qwen/Qwen3-1.7B",
+        rollout_engine="sglang",
+        lora_merge=False,
+        tensor_parallel_size=1,
+        is_moe=False,
+        tied_embeddings=True,
+    ),
+    "qwen3-4b": ModelSpec(
+        key="qwen3-4b",
+        hf_repo="Qwen/Qwen3-4B",
+        rollout_engine="sglang",
+        lora_merge=False,
+        tensor_parallel_size=1,
+        is_moe=False,
+        tied_embeddings=True,
+    ),
+    "llama-3.2-1b-instruct": ModelSpec(
+        key="llama-3.2-1b-instruct",
+        hf_repo="meta-llama/Llama-3.2-1B-Instruct",
+        rollout_engine="sglang",
+        lora_merge=False,
+        tensor_parallel_size=1,
+        is_moe=False,
+        tied_embeddings=True,
+    ),
+    "llama-3.2-3b-instruct": ModelSpec(
+        key="llama-3.2-3b-instruct",
+        hf_repo="meta-llama/Llama-3.2-3B-Instruct",
+        rollout_engine="sglang",
+        lora_merge=False,
+        tensor_parallel_size=1,
+        is_moe=False,
+        tied_embeddings=True,
+    ),
+    "llama-3.1-8b-instruct": ModelSpec(
+        key="llama-3.1-8b-instruct",
+        hf_repo="meta-llama/Llama-3.1-8B-Instruct",
+        rollout_engine="sglang",
+        lora_merge=False,
+        tensor_parallel_size=1,
+        is_moe=False,
+    ),
     "qwen3.5-9b": ModelSpec(
         key="qwen3.5-9b",
         hf_repo="Qwen/Qwen3.5-9B",

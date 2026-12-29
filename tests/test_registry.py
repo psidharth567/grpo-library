@@ -41,3 +41,27 @@ def test_unknown_key_lists_known_models():
     with pytest.raises(KeyError, match="qwen3-8b"):
         resolve_model_path("nope")
     assert all(key == spec.key for key, spec in REGISTRY.items())
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("qwen3-0.6b", "all-linear"),
+        ("llama-3.2-1b-instruct", "all-linear"),
+        ("llama-3.1-8b-instruct", "all-linear-and-embedding"),
+        ("qwen3-8b", "all-linear-and-embedding"),
+    ],
+)
+def test_tied_models_leave_the_shared_matrix_out_of_lora(model, expected):
+    from types import SimpleNamespace
+
+    from grpo_library.launcher import _lora_targets
+
+    default = SimpleNamespace(target_modules="all-linear-and-embedding")
+    assert (
+        _lora_targets(SimpleNamespace(model=SimpleNamespace(name=model), lora=default)) == expected
+    )
+    explicit = SimpleNamespace(target_modules=["q_proj"])
+    assert _lora_targets(SimpleNamespace(model=SimpleNamespace(name=model), lora=explicit)) == [
+        "q_proj"
+    ]

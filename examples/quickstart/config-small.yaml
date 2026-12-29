@@ -1,0 +1,34 @@
+# The quickstart with a 0.6B model, for one consumer GPU.  Run from the repo root:
+#   GPUS=0 scripts/run.sh examples/quickstart/config-small.yaml
+# The engine and the trainer share the GPU, so each holds a copy of the model. If it runs out of
+# memory, lower max_response_length, ppo_max_token_len_per_gpu or gpu_memory_utilization.
+version: 1
+run_name: quickstart-small
+model:
+  name: qwen3-0.6b
+data:
+  path: examples/quickstart/train.jsonl
+  system_prompt: "Think step by step. Put the final answer in \\boxed{}."
+  max_prompt_length: 256
+  max_response_length: 384
+  train_batch_size: 8
+reward:
+  path: examples/quickstart/reward.py
+rollout:
+  n: 4
+  tensor_parallel_size: 1
+  gpu_memory_utilization: 0.35
+lora: {rank: 32, alpha: 64}
+actor:
+  learning_rate: 3.0e-5
+  ppo_mini_batch_size: 8
+  ppo_micro_batch_size_per_gpu: 1
+  ppo_max_token_len_per_gpu: 2048
+  enable_gradient_checkpointing: true
+distributed:
+  n_gpus_per_node: 1
+training:
+  output_dir: outputs/quickstart-small
+  total_epochs: 10
+  max_steps: 20
+  save_freq: 10

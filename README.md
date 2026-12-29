@@ -2,7 +2,7 @@
 
 Train a language model with GRPO from one YAML file, a JSONL dataset and a Python reward function.
 Built on [verl](https://github.com/verl-project/verl), [SGLang](https://github.com/sgl-project/sglang)
-and PyTorch FSDP, with LoRA for dense and mixture-of-experts models up to 35B.
+and PyTorch FSDP, with LoRA for dense and mixture-of-experts models from 0.6B to 35B.
 
 - **Little to write.** Data is `{"prompt": ..., "answer": ...}` per line. A reward is one function.
 - **Mistakes surface before the GPUs start.** `--dry-run` checks the config, data and reward on a laptop.
@@ -16,7 +16,7 @@ and PyTorch FSDP, with LoRA for dense and mixture-of-experts models up to 35B.
 | To do this | You need |
 |---|---|
 | Prepare data, validate configs, run the tests | Python 3.10 to 3.12 |
-| Train | Linux, Docker with the NVIDIA Container Toolkit, one or more H100 GPUs (tested on 8x 80 GB) |
+| Train | Linux, Docker with the NVIDIA Container Toolkit, an NVIDIA GPU with bf16 support (tested on 8x H100 80 GB) |
 
 ## Quick start
 
@@ -46,7 +46,10 @@ GPUS=0 scripts/run.sh examples/quickstart/config-1gpu.yaml
 ```
 
 For your own configs, set `distributed.n_gpus_per_node: 1` and `rollout.tensor_parallel_size: 1`. The
-engine and the trainer each hold a copy of the model, so one GPU is realistic for models up to about 8B.
+engine and the trainer each hold a copy of the model, so 80 GB is realistic for models up to about 8B.
+
+**On a consumer GPU**, start with the 0.6B version, `examples/quickstart/config-small.yaml`. GeForce cards
+need driver 570 or newer.
 
 ## Use your own task
 
@@ -111,13 +114,15 @@ grpo.train(
 
 | Family | Registry keys | Trained in testing |
 |---|---|---|
-| Qwen3 | `qwen3-8b`, `qwen3-14b`, `qwen3-32b` | 8B |
+| Qwen3 | `qwen3-0.6b`, `qwen3-1.7b`, `qwen3-4b`, `qwen3-8b`, `qwen3-14b`, `qwen3-32b` | 8B |
+| Llama 3 | `llama-3.2-1b-instruct`, `llama-3.2-3b-instruct`, `llama-3.1-8b-instruct` | |
 | Qwen3.5 and 3.8 | `qwen3.5-9b`, `qwen3.5-35b-a3b` (MoE), `qwen3.8-27b` | 35B-A3B, 27B |
 | Gemma 4 | `gemma4-26b-a4b-it` (MoE), `gemma4-31b-it` | 26B-A4B |
 | OLMo 3 | `olmo3-32b-think-dpo` | |
 | DeepSeek-R1-Distill | `deepseek-r1-distill-llama-8b` | |
 
-Each model has a short smoke-test config in [`configs/examples/`](configs/examples).
+The larger models have a short smoke-test config in [`configs/examples/`](configs/examples). Llama models are
+gated: accept the license on Hugging Face and set `HF_TOKEN`.
 
 ## How it works
 

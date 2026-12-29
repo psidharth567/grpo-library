@@ -28,7 +28,7 @@ fi
 # drivers (e.g. 535). On a driver that already supports 12.8 (R570+, e.g. 580) the compat libs break CUDA
 # init with error 803 "unsupported display driver / cuda driver combination"; drop them there.
 # GRPO_KEEP_CUDA_COMPAT=1 keeps them.
-_drv_major=$(sed -n 's/.*Kernel Module[^0-9]*\([0-9][0-9]*\)\..*/\1/p' /proc/driver/nvidia/version 2>/dev/null | head -1)
+_drv_major=$(sed -n 's/^NVRM.* \([0-9][0-9][0-9]\)\.[0-9].*/\1/p' /proc/driver/nvidia/version 2>/dev/null | head -1)
 if [[ -n "${_drv_major}" && "${_drv_major}" -ge 570 && "${GRPO_KEEP_CUDA_COMPAT:-0}" != "1" ]]; then
   export LD_LIBRARY_PATH="$(echo "${LD_LIBRARY_PATH:-}" | tr ':' '\n' | grep -v '^/usr/local/cuda/compat/*$' | paste -sd: -)"
   echo "[grpo-entrypoint] host driver ${_drv_major}: not using /usr/local/cuda/compat"
