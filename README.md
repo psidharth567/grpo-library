@@ -138,15 +138,20 @@ flowchart LR
 verl does the training. This library adds a validated config, data and reward handling, and patches
 for the trainer, rollout and sync paths.
 
-## Troubleshooting
+## Good to know
 
-| Problem | Try |
-|---|---|
-| Out of memory in the actor update | `actor.enable_gradient_checkpointing: true`, then a lower `actor.ppo_max_token_len_per_gpu` |
-| Out of memory during rollout or weight sync | a lower `rollout.gpu_memory_utilization` |
-| `reward.path does not exist` | paths are relative to the directory you run from |
-| A one-line error hides what you need | set `GRPO_DEBUG=1` for the traceback |
-| Reward doesn't improve and you suspect the setup | set `GRPO_ROLLOUT_LOG_PROBS=1`; see [checking a run](docs/patches.md#checking-a-run) |
+- **A run that finishes at once may have trained nothing.** If `output_dir` holds a checkpoint that already
+  reached `max_steps`, the run resumes from it, does zero steps and exits normally. Use a new directory.
+- **Reward is flat or odd?** Set `GRPO_ROLLOUT_LOG_PROBS=1` for one step. It shows whether the trainer and the
+  engine agree on the model, which the reward curve can't tell you. See
+  [checking a run](docs/patches.md#checking-a-run).
+- **Out of memory depends on where it happens.** In the actor update, lower
+  `actor.ppo_max_token_len_per_gpu` (8192 or less for Gemma 4, because of its large vocabulary). During weight
+  sync, lower `rollout.gpu_memory_utilization`.
+- **On a shared GPU, set `GRPO_SGLANG_MEMORY_SAVER=0`.** The engine normally frees its cache during the update,
+  and another process can take that memory before the engine gets it back.
+- **`actor/entropy` is NaN by default.** The pass that computes it is skipped to save time. Set
+  `GRPO_SKIP_OLD_LOGPROB=0` to log it.
 
 ## Documentation
 
