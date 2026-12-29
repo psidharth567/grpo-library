@@ -630,7 +630,9 @@ def _gemma_overrides(config: ExperimentConfig, model_path: str) -> list[str]:
     return overrides
 
 
-def _adaptive_rollout_config(model_name: str, tp: int, gpu: float) -> tuple[int, float]:
+def _adaptive_rollout_config(
+    model_name: str, tp: int, gpu: float, n_gpus: int = 8
+) -> tuple[int, float]:
     name = (model_name or "").lower()
     import os as _os
 
@@ -662,7 +664,8 @@ def _adaptive_rollout_config(model_name: str, tp: int, gpu: float) -> tuple[int,
         # Small dense Gemma4 (E2B/E4B, ~5-8B incl. per-layer embeddings) fits TP 1-4.
         if not any(k in name for k in ("e2b", "e4b")):
             tp = max(tp, 8)
-    return tp, gpu
+    # The minimums above assume an 8-GPU node; an engine can never use more GPUs than there are.
+    return min(tp, n_gpus), gpu
 
 
 def build_verl_overrides(config: ExperimentConfig) -> list[str]:
@@ -704,7 +707,9 @@ def build_verl_overrides(config: ExperimentConfig) -> list[str]:
                 _raw_gpu = min(_raw_gpu, float(_v))
             except Exception:
                 pass
-    tp_size, _gpu = _adaptive_rollout_config(config.model.name, _raw_tp, _raw_gpu)
+    tp_size, _gpu = _adaptive_rollout_config(
+        config.model.name, _raw_tp, _raw_gpu, int(config.distributed.n_gpus_per_node)
+    )
     if tp_size != _raw_tp or abs(_gpu - _raw_gpu) > 1e-6:
         warnings.warn(
             f"Adaptive rollout: {config.model.name} tp {_raw_tp}->{tp_size} gpu {_raw_gpu}->{_gpu} to avoid OOM"

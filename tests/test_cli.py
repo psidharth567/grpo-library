@@ -101,3 +101,10 @@ def test_readme_config_is_valid(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     for block in blocks:
         ExperimentConfig.model_validate(yaml.safe_load(block))
+
+
+def test_single_gpu_config_uses_one_gpu_everywhere(capsys):
+    assert main(["train", "--config", "examples/quickstart/config-1gpu.yaml", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "trainer.n_gpus_per_node=1\n" in out
+    assert "rollout.tensor_model_parallel_size=1\n" in out

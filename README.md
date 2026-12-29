@@ -16,7 +16,7 @@ and PyTorch FSDP, with LoRA for dense and mixture-of-experts models up to 35B.
 | To do this | You need |
 |---|---|
 | Prepare data, validate configs, run the tests | Python 3.10 to 3.12 |
-| Train | Linux, Docker with the NVIDIA Container Toolkit, H100 GPUs (tested on 8x 80 GB) |
+| Train | Linux, Docker with the NVIDIA Container Toolkit, one or more H100 GPUs (tested on 8x 80 GB) |
 
 ## Quick start
 
@@ -38,6 +38,15 @@ scripts/run.sh examples/quickstart/config.yaml
 This trains Qwen3-8B on 200 arithmetic questions for 20 steps. Metrics go to
 `outputs/quickstart/metrics.jsonl`, and a standard PEFT adapter is saved in
 `outputs/quickstart/global_step_20/actor/lora_adapter/`.
+
+**On a single GPU** with 80 GB, use the smaller version of the same example:
+
+```bash
+GPUS=0 scripts/run.sh examples/quickstart/config-1gpu.yaml
+```
+
+For your own configs, set `distributed.n_gpus_per_node: 1` and `rollout.tensor_parallel_size: 1`. The
+engine and the trainer each hold a copy of the model, so one GPU is realistic for models up to about 8B.
 
 ## Use your own task
 

@@ -11,12 +11,15 @@ First standalone release.
 - The image builds from this repository alone. SGLang changes for MoE, Gemma 4 and Qwen3.5 are applied from
   `docker/sglang-moe-lora.patch`.
 
+- `examples/quickstart/config-1gpu.yaml`, for a single 80 GB GPU.
+
 ### Changed
 - Training dependencies moved to the `train` extra.
 - Configuration errors print one line. `GRPO_DEBUG=1` shows the traceback.
 - Model weights are found through `GRPO_WEIGHTS_DIR` or the Hugging Face cache.
 
 ### Fixed
+- An engine is never given more GPUs than the node has. Single-GPU configs used to request two.
 - A missing dataset is an error. It used to train on the built-in smoke set.
 - Rewards passed as Python functions work, and `extra_config` is validated.
 - Setting `lora.expert_rank` by hand no longer crashes the launcher.
