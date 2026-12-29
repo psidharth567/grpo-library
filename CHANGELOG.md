@@ -10,7 +10,6 @@ First standalone release.
 - `scripts/build.sh` and `scripts/run.sh`, and an end-to-end example in `examples/quickstart/`.
 - The image builds from this repository alone. SGLang changes for MoE, Gemma 4 and Qwen3.5 are applied from
   `docker/sglang-moe-lora.patch`.
-
 - `examples/quickstart/config-1gpu.yaml`, for a single 80 GB GPU.
 
 ### Changed
