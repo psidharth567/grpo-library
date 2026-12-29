@@ -1,0 +1,699 @@
+diff --git a/tests/utils/test_fsdp_lora_merge.py b/tests/utils/test_fsdp_lora_merge.py
+index 4db22afb..75952079 100644
+--- a/tests/utils/test_fsdp_lora_merge.py
++++ b/tests/utils/test_fsdp_lora_merge.py
+@@ -18,6 +18,7 @@ import pytest
+ import torch
+ import torch.distributed
+ import torch.multiprocessing as mp
++from torch import nn
+ from peft import LoraConfig, get_peft_model
+ from torch.distributed import init_device_mesh
+ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+@@ -30,10 +31,122 @@ from verl.utils.fsdp_utils import (
+     apply_fsdp2,
+     collect_merged_lora_params,
+     get_fsdp_wrap_policy,
++    mark_lora_parameter_factors_for_parent_fsdp,
+     merged_lora_context,
+ )
+ 
+ 
++class _TinyDirectParameterRouter(nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.weight = nn.Parameter(torch.randn(8, 16, dtype=torch.bfloat16))
++
++    def forward(self, inputs):
++        return torch.nn.functional.linear(inputs, self.weight)
++
++
++class _TinyPackedExperts(nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.weight = nn.Parameter(torch.randn(4, 8, 8, dtype=torch.bfloat16))
++
++    def forward(self, inputs):
++        return torch.nn.functional.linear(inputs, self.weight[0])
++
++
++class _TinyDirectParameterBlock(nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.router = _TinyDirectParameterRouter()
++        self.experts = _TinyPackedExperts()
++        self.proj = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
++
++    def forward(self, inputs):
++        return self.proj(self.experts(self.router(inputs)))
++
++
++class _TinyDirectParameterModel(nn.Module):
++    _no_split_modules = ["_TinyDirectParameterBlock"]
++
++    def __init__(self):
++        super().__init__()
++        self.block = _TinyDirectParameterBlock()
++
++    def forward(self, inputs):
++        return self.block(inputs)
++
++
++def _test_direct_parameter_lora_forward_worker(rank, world_size, rendezvous_file):
++    get_torch_device().set_device(rank)
++    torch.distributed.init_process_group(
++        backend=get_nccl_backend(),
++        init_method=f"file://{rendezvous_file}",
++        rank=rank,
++        world_size=world_size,
++    )
++    device_mesh = init_device_mesh(get_device_name(), mesh_shape=(world_size,), mesh_dim_names=("dp",))
++
++    model = _TinyDirectParameterModel().to(get_device_name())
++    model = get_peft_model(
++        model,
++        LoraConfig(
++            r=4,
++            lora_alpha=8,
++            target_modules=[],
++            target_parameters=["block.router.weight", "block.experts.weight"],
++            lora_dropout=0.0,
++            bias="none",
++        ),
++        autocast_adapter_dtype=False,
++    )
++    marked = mark_lora_parameter_factors_for_parent_fsdp(model)
++    assert marked == 4
++
++    model = FSDP(
++        model,
++        use_orig_params=True,
++        device_id=get_torch_device().current_device(),
++        sharding_strategy=ShardingStrategy.FULL_SHARD,
++        mixed_precision=MixedPrecision(
++            param_dtype=torch.bfloat16,
++            reduce_dtype=torch.bfloat16,
++            buffer_dtype=torch.bfloat16,
++        ),
++        device_mesh=device_mesh,
++        auto_wrap_policy=get_fsdp_wrap_policy(module=model, is_lora=True),
++    )
++
++    # ParamWrapper reads factor weights directly, so the factor modules must
++    # remain owned by the enclosing block FSDP rather than becoming FSDP
++    # children whose pre-forward hooks would never execute.
++    from peft.tuners.lora.layer import ParamWrapper
++
++    wrappers = [module for module in model.modules() if isinstance(module, ParamWrapper)]
++    assert len(wrappers) == 2
++    for wrapper in wrappers:
++        assert not isinstance(wrapper.lora_A["default"], FSDP)
++        assert not isinstance(wrapper.lora_B["default"], FSDP)
++
++    inputs = torch.randn(4, 16, device=get_device_name(), dtype=torch.bfloat16)
++    output = model(inputs)
++    assert output.shape == (4, 8)
++    output.float().square().mean().backward()
++
++    torch.distributed.destroy_process_group()
++
++
++@pytest.mark.parametrize("world_size", (2,))
++def test_direct_parameter_lora_forward_fsdp(world_size, tmp_path):
++    rendezvous_file = str(tmp_path / "rdzv_file_direct_parameter")
++    os.makedirs(os.path.dirname(rendezvous_file), exist_ok=True)
++    mp.spawn(
++        fn=_test_direct_parameter_lora_forward_worker,
++        args=(world_size, rendezvous_file),
++        nprocs=world_size,
++        join=True,
++    )
++
++
+ def _test_merged_lora_context_worker(
+     rank, world_size, rendezvous_file, strategy, model_config, lora_config_dict, backup_adapters
+ ):
+diff --git a/verl/utils/fsdp_utils.py b/verl/utils/fsdp_utils.py
+index 8ec9c6c0..34f24adf 100644
+--- a/verl/utils/fsdp_utils.py
++++ b/verl/utils/fsdp_utils.py
+@@ -17,9 +17,10 @@ import itertools
+ import json
+ import math
+ import os
++import re
+ from abc import ABC
+ from collections import OrderedDict
+-from contextlib import contextmanager, nullcontext
++from contextlib import ExitStack, contextmanager, nullcontext
+ from typing import Optional, cast
+ 
+ import torch
+@@ -114,6 +115,7 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False):
+                 len(list(module.named_children())) == 0
+                 and getattr(module, "weight", None) is not None
+                 and module.weight.requires_grad
++                and not getattr(module, "_fsdp_wrap_with_parent", False)
+             )
+ 
+         lambda_policy = functools.partial(lambda_auto_wrap_policy, lambda_fn=lambda_policy_fn)
+@@ -143,6 +145,79 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False):
+     return auto_wrap_policy
+ 
+ 
++def _fsdp_safe_lora_parameter_forward(self, inputs, *args, **kwargs):
++    """Run a PEFT ParamWrapper without mutating FSDP's parameter registry."""
++    self._check_forward_args(inputs, *args, **kwargs)
++    adapter_names = kwargs.pop("adapter_names", None)
++
++    if self.disable_adapters:
++        if self.merged:
++            self.unmerge()
++        return self.base_layer(inputs, *args, **kwargs)
++    if adapter_names is not None:
++        raise ValueError("lora.ParamWrapper does not support mixed adapter batches")
++    if self.merged:
++        return self.base_layer(inputs, *args, **kwargs)
++
++    delta_weight = None
++    for active_adapter in self.active_adapters:
++        if active_adapter not in self.lora_A:
++            continue
++        adapter_delta = self.get_delta_weight(active_adapter)
++        delta_weight = adapter_delta if delta_weight is None else delta_weight + adapter_delta
++    if delta_weight is None:
++        return self.base_layer(inputs, *args, **kwargs)
++
++    base_parameter = self.get_param()
++    effective_parameter = base_parameter + delta_weight.to(
++        device=base_parameter.device,
++        dtype=base_parameter.dtype,
++    )
++    return torch.func.functional_call(
++        self.base_layer,
++        {self.parameter_name: effective_parameter},
++        (inputs, *args),
++        kwargs,
++    )
++
++
++def mark_lora_parameter_factors_for_parent_fsdp(module: nn.Module) -> int:
++    """Make PEFT direct-parameter LoRA compatible with FSDP.
++
++    PEFT ``ParamWrapper`` computes its delta by reading ``lora_A.weight`` and
++    ``lora_B.weight`` directly. If VERL independently wraps those leaf Linear
++    modules, their FSDP pre-forward hooks never run and the delta matmul sees
++    flattened local shards. Marking only these factor modules makes the
++    enclosing transformer-layer FSDP own and all-gather them instead.
++
++    Its default forward also dynamically registers and removes a parametrization,
++    which mutates the parameter registry and is invalid for an FSDP all-gathered
++    view. A stateless functional call supplies the effective parameter without
++    changing registration, while preserving gradients through both factors.
++
++    Regular module LoRA is intentionally left unchanged because its forward
++    path calls the factor modules and therefore triggers their FSDP hooks.
++    """
++    try:
++        from peft.tuners.lora.layer import ParamWrapper
++    except ImportError:
++        return 0
++
++    if not getattr(ParamWrapper, "_verl_fsdp_safe_forward_enabled", False):
++        ParamWrapper.forward = _fsdp_safe_lora_parameter_forward
++        ParamWrapper._verl_fsdp_safe_forward_enabled = True
++
++    marked = 0
++    for wrapper in module.modules():
++        if not isinstance(wrapper, ParamWrapper):
++            continue
++        for factor_container in (wrapper.lora_A, wrapper.lora_B):
++            for factor in factor_container.values():
++                factor._fsdp_wrap_with_parent = True
++                marked += 1
++    return marked
++
++
+ @torch.no_grad()
+ def offload_fsdp_model_to_cpu(model: FSDP, empty_cache: bool = True):
+     if fsdp_version(model) == 2 or fsdp_version(model) == 0:
+@@ -593,6 +668,11 @@ def fsdp2_clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinit
+ def layered_summon_lora_params(fsdp_module) -> OrderedDict:
+     from peft.utils.save_and_load import get_peft_model_state_dict
+ 
++    def _normalize_lora_name(name):
++        name = name.replace("_fsdp_wrapped_module.", "")
++        name = name.replace("._fsdp_wrapped_module", "")
++        return re.sub(r"\.default(?=\.weight$|$)", "", name)
++
+     def __prefix_submodules(module, prefix):
+         for name, submodule in module.named_modules():
+             if name.startswith(prefix) and "." not in name[len(prefix) :]:
+@@ -619,7 +699,23 @@ def layered_summon_lora_params(fsdp_module) -> OrderedDict:
+                 continue
+             if fsdp_version(submodule) > 0:
+                 with FSDP.summon_full_params(submodule, writeback=False):
+-                    sub_lora_params = get_peft_model_state_dict(peft_model, state_dict=submodule.state_dict())
++                    submodule_state = submodule.state_dict()
++                    sub_lora_params = get_peft_model_state_dict(
++                        peft_model, state_dict=submodule_state
++                    )
++                    # PEFT's model-level selector can miss adapters on root
++                    # embeddings/output heads when it receives one FSDP
++                    # submodule state dict at a time. Supplement it directly
++                    # from that summoned submodule and strip the adapter name
++                    # exactly as get_peft_model_state_dict does.
++                    for state_name, state_value in submodule_state.items():
++                        if (
++                            "lora_" not in state_name
++                            and "lora_embedding_" not in state_name
++                        ):
++                            continue
++                        normalized_name = _normalize_lora_name(state_name)
++                        sub_lora_params.setdefault(normalized_name, state_value)
+                     sub_lora_params = {
+                         f"{prefix}.{name}": param.full_tensor().detach().cpu()
+                         if hasattr(param, "full_tensor")
+@@ -629,6 +725,70 @@ def layered_summon_lora_params(fsdp_module) -> OrderedDict:
+                     lora_params.update(sub_lora_params)
+                     submodule._is_root = False
+                 get_torch_device().empty_cache()
++
++    # A root output head can have its lora_A/lora_B ModuleDict entries wrapped
++    # directly by FSDP.  In that case walking only decoder-layer wrappers
++    # returns local flattened shards for the head.  Summon these tiny adapter
++    # wrappers individually and reconstruct their PEFT checkpoint names.
++    for module_name, submodule in fsdp_module.named_modules():
++        if (
++            ".lora_A." not in module_name
++            and ".lora_B." not in module_name
++            and ".lora_embedding_A." not in module_name
++            and ".lora_embedding_B." not in module_name
++        ):
++            continue
++        if fsdp_version(submodule) <= 0:
++            continue
++        with FSDP.summon_full_params(submodule, writeback=False):
++            for state_name, state_value in submodule.state_dict().items():
++                normalized_name = _normalize_lora_name(
++                    f"{module_name}.{state_name}"
++                )
++                value = (
++                    state_value.full_tensor()
++                    if hasattr(state_value, "full_tensor")
++                    else state_value
++                )
++                lora_params[normalized_name] = value.detach().cpu()
++            submodule._is_root = False
++        get_torch_device().empty_cache()
++
++    # Decoder blocks are independently wrapped, but PEFT adapters attached to
++    # root-level embeddings and the language-model head are owned by the root
++    # FSDP instance.  The layer-wise loop above cannot see those parameters.
++    # Summoning only the root (not its wrapped decoder children) keeps peak
++    # memory bounded while making the two adapter families complete.
++    if fsdp_version(fsdp_module) > 0:
++        with FSDP.summon_full_params(
++            fsdp_module, recurse=False, writeback=False
++        ):
++            for name, param in peft_model.named_parameters():
++                is_root_adapter = (
++                    ("lora_" in name or "lora_embedding_" in name)
++                    and (
++                        ".embed_tokens." in name
++                        or name.startswith("base_model.model.model.embed_tokens.")
++                        or ".visual.pos_embed." in name
++                        or (
++                            (
++                                ".lm_head." in name
++                                or name.startswith("base_model.model.lm_head.")
++                            )
++                            and "._fsdp_wrapped_module." not in name
++                        )
++                    )
++                )
++                if not is_root_adapter:
++                    continue
++                normalized_name = _normalize_lora_name(name)
++                value = (
++                    param.full_tensor()
++                    if hasattr(param, "full_tensor")
++                    else param
++                )
++                lora_params[normalized_name] = value.detach().cpu()
++        get_torch_device().empty_cache()
+     return lora_params
+ 
+ 
+@@ -861,23 +1021,6 @@ def collect_merged_lora_params(module: nn.Module) -> OrderedDict:
+ 
+     from peft.tuners.lora import LoraLayer
+ 
+-    def _backup_base_weights(mod):
+-        """Clone base weights of LoRA target modules before merge."""
+-        backups = {}
+-        for mname, m in mod.named_modules():
+-            if isinstance(m, LoraLayer):
+-                base = m.get_base_layer()
+-                backups[mname] = base.weight.data.clone()
+-        return backups
+-
+-    def _restore_base_weights(mod, backups):
+-        """Restore base weights from backup, avoiding merge/unmerge drift."""
+-        for mname, m in mod.named_modules():
+-            if isinstance(m, LoraLayer) and mname in backups:
+-                base = m.get_base_layer()
+-                base.weight.data.copy_(backups[mname])
+-        _clean_merged_lora_(mod)
+-
+     def _clean_key(key):
+         key = key.replace("_fsdp_wrapped_module.", "")
+         key = key.replace("base_model.model.", "")
+@@ -885,18 +1028,118 @@ def collect_merged_lora_params(module: nn.Module) -> OrderedDict:
+         return key
+ 
+     if ver == 1:
+-        with FSDP.summon_full_params(module, writeback=True, with_grads=False):
+-            backups = _backup_base_weights(module)
+-            _merge_or_unmerge_lora_(module, merge=True)
+-            model = peft_model.base_model.model
+-            for name, param in model.state_dict().items():
++        # FSDP1's regular root summon materializes the entire model on every
++        # rank.  Cloning all targeted base weights before PEFT merge then needs
++        # almost a second model copy and OOMs at 32B+.  Instead, materialize one
++        # independently wrapped block at a time, merge inside a writeback=False
++        # context, copy the merged base tensors to CPU, and discard the
++        # temporary full parameters when leaving the context.
++        fsdp_children = []
++        for child_name, child in module.named_modules():
++            if not child_name or fsdp_version(child) <= 0:
++                continue
++            if any(
++                child_name.startswith(f"{parent_name}.")
++                for parent_name, _ in fsdp_children
++            ):
++                continue
++            fsdp_children.append((child_name, child))
++
++        adapter_fsdp_children = []
++        block_fsdp_children = []
++        for child_name, child in fsdp_children:
++            if any(
++                marker in child_name
++                for marker in (
++                    ".lora_A.",
++                    ".lora_B.",
++                    ".lora_embedding_A.",
++                    ".lora_embedding_B.",
++                )
++            ):
++                adapter_fsdp_children.append((child_name, child))
++            else:
++                block_fsdp_children.append((child_name, child))
++
++        for child_name, child in block_fsdp_children:
++            with FSDP.summon_full_params(
++                child, writeback=False, with_grads=False
++            ):
++                _merge_or_unmerge_lora_(child, merge=True)
++                for name, param in child.state_dict().items():
++                    if any(x in name for x in ["_flat_param", "lora_"]):
++                        continue
++                    clean_name = _clean_key(f"{child_name}.{name}")
++                    merged_params[clean_name] = (
++                        param.full_tensor().detach().cpu()
++                        if hasattr(param, "full_tensor")
++                        else param.detach().cpu()
++                    )
++                _clean_merged_lora_(child)
++                child._is_root = False
++            get_torch_device().empty_cache()
++
++        # Embeddings, the final norm, and lm_head are normally managed by the
++        # root FSDP instance.  PEFT may wrap lm_head.lora_A/B as separate tiny
++        # FSDP children, so summon those alongside root-only parameters before
++        # merging the root-level LoRA layers.
++        child_prefixes = [
++            child_name.replace("_fsdp_wrapped_module.", "")
++            for child_name, _ in fsdp_children
++        ]
++        block_prefixes = [
++            child_name.replace("_fsdp_wrapped_module.", "")
++            for child_name, _ in block_fsdp_children
++        ]
++        root_lora_layers = [
++            (name, submodule)
++            for name, submodule in peft_model.named_modules()
++            if isinstance(submodule, LoraLayer)
++            and not any(
++                name == prefix or name.startswith(f"{prefix}.")
++                for prefix in block_prefixes
++            )
++        ]
++
++        with ExitStack() as stack:
++            stack.enter_context(
++                FSDP.summon_full_params(
++                    module,
++                    recurse=False,
++                    writeback=False,
++                    with_grads=False,
++                )
++            )
++            for _, child in adapter_fsdp_children:
++                stack.enter_context(
++                    FSDP.summon_full_params(
++                        child, writeback=False, with_grads=False
++                    )
++                )
++            with torch.no_grad():
++                for _, lora_layer in root_lora_layers:
++                    if not getattr(lora_layer, "merged", False):
++                        lora_layer.merge()
++
++            for name, param in peft_model.named_parameters():
+                 if any(x in name for x in ["_flat_param", "lora_"]):
+                     continue
+-                name = name.replace("_fsdp_wrapped_module.", "").replace(".base_layer", "")
+-                merged_params[name] = (
+-                    param.full_tensor().detach().cpu() if hasattr(param, "full_tensor") else param.detach().cpu()
++                if any(
++                    name == prefix or name.startswith(f"{prefix}.")
++                    for prefix in child_prefixes
++                ):
++                    continue
++                clean_name = _clean_key(name)
++                merged_params[clean_name] = (
++                    param.full_tensor().detach().cpu()
++                    if hasattr(param, "full_tensor")
++                    else param.detach().cpu()
+                 )
+-            _restore_base_weights(module, backups)
++            for _, lora_layer in root_lora_layers:
++                if getattr(lora_layer, "merged_adapters", None):
++                    lora_layer.merged_adapters = []
++            for _, child in adapter_fsdp_children:
++                child._is_root = False
+         get_torch_device().empty_cache()
+     else:
+         # FSDP2: backup sharded weights, merge per-leaf, extract via full_tensor(), restore.
+diff --git a/verl/workers/fsdp_workers.py b/verl/workers/fsdp_workers.py
+index ed630634..3c6c4076 100644
+--- a/verl/workers/fsdp_workers.py
++++ b/verl/workers/fsdp_workers.py
+@@ -516,23 +516,108 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+                 # Copy adapter to local if needed
+                 local_adapter_path = copy_to_local(lora_adapter_path, use_shm=self.config.model.get("use_shm", False))
+ 
+-                actor_module = PeftModel.from_pretrained(actor_module, local_adapter_path, is_trainable=True)
++                actor_module = PeftModel.from_pretrained(
++                    actor_module,
++                    local_adapter_path,
++                    is_trainable=True,
++                    autocast_adapter_dtype=False,
++                )
+                 peft_config = actor_module.peft_config["default"]
+                 # Ensure task_type is TaskType enum, not string
+                 if isinstance(peft_config.task_type, str):
+                     peft_config.task_type = TaskType.CAUSAL_LM
+ 
+             else:
++                target_modules = convert_to_regular_types(self.config.model.target_modules)
++                target_parameters = convert_to_regular_types(self.config.model.target_parameters)
++                if target_modules == "all-linear-and-embedding":
++                    supported_types = (torch.nn.Linear, torch.nn.Embedding)
++                    target_modules = [
++                        name
++                        for name, module in actor_module.named_modules()
++                        if name and isinstance(module, supported_types)
++                    ]
++                    packed_parameter_targets = []
++                    for module_name, module in actor_module.named_modules():
++                        class_name = type(module).__name__.lower()
++                        if "expert" not in class_name and "router" not in class_name:
++                            continue
++                        for parameter_name, parameter in module.named_parameters(recurse=False):
++                            if parameter.ndim in (2, 3):
++                                packed_parameter_targets.append(f"{module_name}.{parameter_name}")
++                    target_parameters = sorted(
++                        set((target_parameters or []) + packed_parameter_targets)
++                    )
++                    if self.rank == 0:
++                        embedding_count = sum(
++                            isinstance(module, torch.nn.Embedding)
++                            for module in actor_module.modules()
++                        )
++                        print(
++                            "Resolved all-layer LoRA targets: "
++                            f"{len(target_modules)} linear/embedding modules "
++                            f"({embedding_count} embeddings), "
++                            f"{len(target_parameters)} packed expert/router parameters"
++                        )
++
+                 # Convert config to regular Python types before creating PEFT model
+                 lora_config = {
+                     "task_type": TaskType.CAUSAL_LM,
+                     "r": self.config.model.lora_rank,
+                     "lora_alpha": self.config.model.lora_alpha,
+-                    "target_modules": convert_to_regular_types(self.config.model.target_modules),
++                    "target_modules": target_modules,
++                    "target_parameters": target_parameters,
+                     "exclude_modules": convert_to_regular_types(self.config.model.exclude_modules),
++                    "lora_dropout": 0.0,
+                     "bias": "none",
++                    # Keep input/output adapters tied when the base model ties
++                    # embed_tokens and lm_head. This is required because the
++                    # rollout path merges adapters before synchronizing weights.
++                    "ensure_weight_tying": True,
+                 }
+-                actor_module = get_peft_model(actor_module, LoraConfig(**lora_config))
++                actor_module = get_peft_model(
++                    actor_module,
++                    LoraConfig(**lora_config),
++                    autocast_adapter_dtype=False,
++                )
++
++            from verl.utils.fsdp_utils import mark_lora_parameter_factors_for_parent_fsdp
++
++            parent_owned_factor_count = mark_lora_parameter_factors_for_parent_fsdp(actor_module)
++            if self.rank == 0 and parent_owned_factor_count:
++                print(
++                    "Keeping "
++                    f"{parent_owned_factor_count} direct-parameter LoRA factors "
++                    "inside their enclosing FSDP units"
++                )
++
++            actor_module.to(dtype=torch_dtype)
++
++            unexpected_trainable = [
++                name
++                for name, parameter in actor_module.named_parameters()
++                if parameter.requires_grad
++                and "lora_" not in name
++                and "lora_embedding_" not in name
++            ]
++            if unexpected_trainable:
++                preview = ", ".join(unexpected_trainable[:20])
++                raise RuntimeError(
++                    "LoRA-only invariant failed; non-adapter parameters are trainable: "
++                    f"{preview}"
++                )
++            non_bf16_trainable = [
++                f"{name}={parameter.dtype}"
++                for name, parameter in actor_module.named_parameters()
++                if parameter.requires_grad
++                and parameter.is_floating_point()
++                and parameter.dtype != torch.bfloat16
++            ]
++            if non_bf16_trainable:
++                raise RuntimeError(
++                    "bf16-only invariant failed for trainable adapter parameters: "
++                    + ", ".join(non_bf16_trainable[:20])
++                )
+ 
+         self.use_orig_params = fsdp_config.get("use_orig_params", False)
+         if self.config.actor.get("freeze_vision_tower", False):
+diff --git a/verl/workers/rollout/sglang_rollout/async_sglang_server.py b/verl/workers/rollout/sglang_rollout/async_sglang_server.py
+index f6eaa6d7..2c45266c 100644
+--- a/verl/workers/rollout/sglang_rollout/async_sglang_server.py
++++ b/verl/workers/rollout/sglang_rollout/async_sglang_server.py
+@@ -28,10 +28,14 @@ from ray.actor import ActorHandle
+ from sglang.srt.entrypoints.http_server import (
+     ServerArgs,
+     _GlobalState,
+-    _launch_subprocesses,
+     app,
+     set_global_state,
+ )
++try:
++    from sglang.srt.entrypoints.http_server import _launch_subprocesses
++except ImportError:
++    # SGLang >=0.5.10 moved this private launcher onto Engine.
++    _launch_subprocesses = None
+ from sglang.srt.managers.io_struct import (
+     ContinueGenerationReqInput,
+     GenerateReqInput,
+@@ -206,7 +210,10 @@ class SGLangHttpServer:
+         }
+ 
+         # update lora-related args
+-        if self.model_config.lora_rank > 0:
++        if (
++            self.model_config.lora_rank > 0
++            and not self.model_config.lora.get("merge", False)
++        ):
+             args.update(
+                 {
+                     "enable_lora": True,
+@@ -239,7 +246,13 @@ class SGLangHttpServer:
+         # enable_weights_cpu_backup is supported in sglang>=0.5.3
+         if "enable_weights_cpu_backup" in [f.name for f in dataclasses.fields(ServerArgs)]:
+             enable_weights_cpu_backup = (
+-                True if self.rollout_mode == RolloutMode.COLOCATED or self.model_config.lora_rank > 0 else False
++                True
++                if self.rollout_mode == RolloutMode.COLOCATED
++                or (
++                    self.model_config.lora_rank > 0
++                    and not self.model_config.lora.get("merge", False)
++                )
++                else False
+             )
+             args["enable_weights_cpu_backup"] = enable_weights_cpu_backup
+ 
+@@ -265,7 +278,23 @@ class SGLangHttpServer:
+         sglang.srt.entrypoints.engine._set_envs_and_config = _set_envs_and_config
+         os.environ["SGLANG_BLOCK_NONZERO_RANK_CHILDREN"] = "0"
+         server_args = ServerArgs(**args)
+-        if version.parse(sglang.__version__) >= version.parse("0.5.7"):
++        if _launch_subprocesses is None:
++            (
++                self.tokenizer_manager,
++                self.template_manager,
++                _,
++                scheduler_init_result,
++                subprocess_watchdog,
++            ) = sglang.srt.entrypoints.engine.Engine._launch_subprocesses(
++                server_args=server_args,
++                init_tokenizer_manager_func=sglang.srt.entrypoints.engine.init_tokenizer_manager,
++                run_scheduler_process_func=sglang.srt.entrypoints.engine.run_scheduler_process,
++                run_detokenizer_process_func=sglang.srt.entrypoints.engine.run_detokenizer_process,
++            )
++            self.scheduler_info = scheduler_init_result.scheduler_infos[0]
++            if self.tokenizer_manager is not None:
++                self.tokenizer_manager._subprocess_watchdog = subprocess_watchdog
++        elif version.parse(sglang.__version__) >= version.parse("0.5.7"):
+             self.tokenizer_manager, self.template_manager, self.scheduler_info, *_ = _launch_subprocesses(
+                 server_args=server_args,
+                 init_tokenizer_manager_func=sglang.srt.entrypoints.engine.init_tokenizer_manager,
+@@ -397,7 +426,10 @@ class SGLangHttpServer:
+         generate_request = GenerateReqInput(**request)
+ 
+         # Add lora request
+-        if self.model_config.lora_rank > 0:
++        if (
++            self.model_config.lora_rank > 0
++            and not self.model_config.lora.get("merge", False)
++        ):
+             generate_request.lora_path = SGLANG_LORA_NAME
+ 
+         output = await self.tokenizer_manager.generate_request(generate_request, None).__anext__()

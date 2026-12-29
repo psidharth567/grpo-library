@@ -1,0 +1,175 @@
+diff --git a/verl/utils/fsdp_utils.py b/verl/utils/fsdp_utils.py
+index b1afc0d4..e265f1e3 100644
+--- a/verl/utils/fsdp_utils.py
++++ b/verl/utils/fsdp_utils.py
+@@ -672,9 +672,20 @@ def fsdp2_clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinit
+     return total_norm
+ 
+ 
+-def layered_summon_lora_params(fsdp_module) -> OrderedDict:
++def layered_summon_lora_params(
++    fsdp_module,
++    preserve_tensor_device: bool = False,
++) -> OrderedDict:
+     from peft.utils.save_and_load import get_peft_model_state_dict
+ 
++    def _materialize(param):
++        value = param.full_tensor() if hasattr(param, "full_tensor") else param
++        value = value.detach()
++        # Summoned full parameters become invalid when their context exits.
++        # Fast colocated sync retains a compact adapter-only GPU clone; the
++        # existing paths preserve their historical CPU materialization.
++        return value.clone() if preserve_tensor_device else value.cpu()
++
+     def _normalize_lora_name(name):
+         name = name.replace("_fsdp_wrapped_module.", "")
+         name = name.replace("._fsdp_wrapped_module", "")
+@@ -724,14 +735,13 @@ def layered_summon_lora_params(fsdp_module) -> OrderedDict:
+                         normalized_name = _normalize_lora_name(state_name)
+                         sub_lora_params.setdefault(normalized_name, state_value)
+                     sub_lora_params = {
+-                        f"{prefix}.{name}": param.full_tensor().detach().cpu()
+-                        if hasattr(param, "full_tensor")
+-                        else param.detach().cpu()
++                        f"{prefix}.{name}": _materialize(param)
+                         for name, param in sub_lora_params.items()
+                     }
+                     lora_params.update(sub_lora_params)
+                     submodule._is_root = False
+-                get_torch_device().empty_cache()
++                if not preserve_tensor_device:
++                    get_torch_device().empty_cache()
+ 
+     # A root output head can have its lora_A/lora_B ModuleDict entries wrapped
+     # directly by FSDP.  In that case walking only decoder-layer wrappers
+@@ -752,14 +762,10 @@ def layered_summon_lora_params(fsdp_module) -> OrderedDict:
+                 normalized_name = _normalize_lora_name(
+                     f"{module_name}.{state_name}"
+                 )
+-                value = (
+-                    state_value.full_tensor()
+-                    if hasattr(state_value, "full_tensor")
+-                    else state_value
+-                )
+-                lora_params[normalized_name] = value.detach().cpu()
++                lora_params[normalized_name] = _materialize(state_value)
+             submodule._is_root = False
+-        get_torch_device().empty_cache()
++        if not preserve_tensor_device:
++            get_torch_device().empty_cache()
+ 
+     # Decoder blocks are independently wrapped, but PEFT adapters attached to
+     # root-level embeddings and the language-model head are owned by the root
+@@ -789,17 +795,18 @@ def layered_summon_lora_params(fsdp_module) -> OrderedDict:
+                 if not is_root_adapter:
+                     continue
+                 normalized_name = _normalize_lora_name(name)
+-                value = (
+-                    param.full_tensor()
+-                    if hasattr(param, "full_tensor")
+-                    else param
+-                )
+-                lora_params[normalized_name] = value.detach().cpu()
++                lora_params[normalized_name] = _materialize(param)
+-        get_torch_device().empty_cache()
++        if not preserve_tensor_device:
++            get_torch_device().empty_cache()
+     return lora_params
+ 
+ 
+-def collect_lora_params(module: FSDP, layered_summon: bool, base_sync_done: bool) -> OrderedDict:
++def collect_lora_params(
++    module: FSDP,
++    layered_summon: bool,
++    base_sync_done: bool,
++    preserve_tensor_device: bool = False,
++) -> OrderedDict:
+     """
+     collect lora params or full params if base model is not ready in vllm
+     work with if isinstance(self.module._fsdp_wrapped_module, PeftModel)
+@@ -815,7 +822,10 @@ def collect_lora_params(module: FSDP, layered_summon: bool, base_sync_done: bool
+                     "To use layered_summon, you must make sure base-model is preloaded in vllm, e.g. let "
+                     "rollout.load_format=safetensors"
+                 )
+-            lora_params = layered_summon_lora_params(module)
++            lora_params = layered_summon_lora_params(
++                module,
++                preserve_tensor_device=preserve_tensor_device,
++            )
+         else:
+             with FSDP.summon_full_params(module, writeback=False):
+                 if base_sync_done:
+diff --git a/verl/workers/fsdp_workers.py b/verl/workers/fsdp_workers.py
+index 262e5909..0652afe4 100644
+--- a/verl/workers/fsdp_workers.py
++++ b/verl/workers/fsdp_workers.py
+@@ -570,11 +570,54 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+                     "exclude_modules": convert_to_regular_types(self.config.model.exclude_modules),
+                     "lora_dropout": 0.0,
+                     "bias": "none",
+-                    # Keep input/output adapters tied when the base model ties
+-                    # embed_tokens and lm_head. This is required because the
+-                    # rollout path merges adapters before synchronizing weights.
+-                    "ensure_weight_tying": True,
++                    "ensure_weight_tying": bool(
++                        self.config.model.lora.get(
++                            "ensure_weight_tying",
++                            True,
++                        )
++                    ),
+                 }
++                expert_rank = self.config.model.lora.get("expert_rank")
++                shared_expert_rank = self.config.model.lora.get(
++                    "shared_expert_rank",
++                    expert_rank,
++                )
++                rank_pattern = dict(
++                    convert_to_regular_types(
++                        self.config.model.lora.get("rank_pattern", {})
++                    )
++                    or {}
++                )
++                if expert_rank is not None:
++                    rank_pattern.update(
++                        {
++                            "experts.gate_up_proj": int(expert_rank),
++                            "experts.down_proj": int(expert_rank),
++                        }
++                    )
++                if shared_expert_rank is not None:
++                    rank_pattern.update(
++                        {
++                            "mlp.gate_proj": int(shared_expert_rank),
++                            "mlp.up_proj": int(shared_expert_rank),
++                            "mlp.down_proj": int(shared_expert_rank),
++                        }
++                    )
++                alpha_pattern = dict(
++                    convert_to_regular_types(
++                        self.config.model.lora.get("alpha_pattern", {})
++                    )
++                    or {}
++                )
++                if rank_pattern:
++                    scaling = (
++                        self.config.model.lora_alpha
++                        / self.config.model.lora_rank
++                    )
++                    for target, rank in rank_pattern.items():
++                        alpha_pattern.setdefault(target, int(rank * scaling))
++                    lora_config["rank_pattern"] = rank_pattern
++                    lora_config["alpha_pattern"] = alpha_pattern
+                 actor_module = get_peft_model(
+                     actor_module,
+                     LoraConfig(**lora_config),
+@@ -871,6 +914,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+                     module=self.actor_module_fsdp,
+                     layered_summon=self.config.rollout.get("layered_summon", False),
+                     base_sync_done=self.base_sync_done,
++                    preserve_tensor_device=(
++                        self.config.model.lora.get("sync_mode", "default")
++                        == "fast"
++                    ),
+                 )
+                 if not self.base_sync_done:
+                     params = {replace_lora_wrapper(k, peft_config): v for k, v in params.items()}

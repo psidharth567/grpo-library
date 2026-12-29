@@ -1,0 +1,8 @@
+.git
+.deps
+.venv*
+.cache
+**/__pycache__
+outputs
+bench-results
+*.log

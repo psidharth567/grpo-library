@@ -1,0 +1,75 @@
+[project]
+name = "grpo-lib"
+version = "0.2.0"
+description = "GRPO with LoRA for dense and MoE language models, on verl, SGLang and FSDP"
+readme = "README.md"
+license = "Apache-2.0"
+authors = [{ name = "Sidharth Pulipaka" }]
+requires-python = ">=3.10,<3.13"
+# Enough for `prepare-data`, `train --dry-run` and most tests. Training runs in the Docker image
+# (docker/requirements.lock.txt), or with the "train" extra plus scripts/setup_verl_patched.sh.
+dependencies = [
+    "torch>=2.9.0",
+    "transformers>=5.12.0",
+    "peft>=0.14.0",
+    "pandas>=2.0.0",
+    "pyarrow>=15.0.0",
+    "pydantic>=2.0.0",
+    "pyyaml>=6.0.0",
+    "huggingface-hub>=0.25.0",
+    "dill>=0.3.8",
+]
+
+[project.optional-dependencies]
+train = [
+    "ray[default]>=2.40.0",
+    "accelerate>=1.2.0",
+    "datasets>=3.0.0",
+    "hydra-core>=1.3.0",
+    "omegaconf>=2.3.0",
+    "qwen-vl-utils>=0.0.8",
+    "wandb>=0.18.0",
+    "tensordict>=0.6.0",
+    "sglang>=0.5.2",
+    "cachetools>=5.0.0",
+]
+dev = ["pytest>=8.0.0", "ruff>=0.8.0"]
+
+[project.scripts]
+grpo-lib = "grpo_library.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/grpo_library"]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+extend-exclude = [".deps"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+# E501: the formatter owns line length. The rest are style preferences.
+ignore = ["B028", "B905", "E501", "SIM102", "SIM103", "SIM105", "SIM108", "UP031"]
+
+[tool.ruff.lint.per-file-ignores]
+# Patch modules: imports double as availability checks, and their order is deliberate.
+"src/grpo_library/patches/*" = ["F401", "F841", "I001", "SIM118"]
+"src/grpo_library/worker_setup.py" = ["I001"]
+"src/grpo_library/main_grpo.py" = ["E402"]  # patches must be installed before verl is imported
+"tests/*" = ["B007", "E402", "SIM115"]

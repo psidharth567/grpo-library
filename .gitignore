@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+.venv/
+.venv-gemma/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pytype/
+
+# HuggingFace & datasets caches (keep .gitkeep, ignore blobs)
+.cache/
+datasets/parquet/
+datasets/*.lock
+.cache/huggingface/
+.cache/prepared/
+hf_cache/
+*.safetensors
+*.bin
+
+# Outputs - large checkpoints, logs, shm
+outputs/
+!outputs/.gitkeep
+*.log
+*.out
+*.err
+sbatch-*.out
+ray_results/
+
+# Temp & local
+tmp_*.yaml
+tmp_*.sh
+tmp_run_*.sh
+run_pending_smokes.sh
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.tmp
+.env
+
+# Perf & scratch
+perf/
+scratch/
+tmp/
+
+# Patched verl and SGLang (scripts/setup_*_patched.sh)
+.deps/
+*.patch.orig

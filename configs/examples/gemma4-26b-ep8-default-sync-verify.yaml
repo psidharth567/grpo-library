@@ -1,0 +1,60 @@
+version: 1
+run_name: gemma4-26b-ep8-default-sync-verify
+model:
+  name: gemma4-26b-a4b-it
+  cache_dir: .cache/huggingface
+  trust_remote_code: true
+data:
+  cache_dir: .cache/prepared
+  max_prompt_length: 256
+  max_response_length: 256
+  train_batch_size: 8
+lora:
+  alpha: 64
+  merge: false
+  sync_mode: default
+  target_modules: all-linear-and-embedding
+  rank: 32
+  ensure_weight_tying: false
+rollout:
+  attention_backend: triton
+  enforce_eager: false
+  engine: sglang
+  gpu_memory_utilization: 0.25
+  layered_summon: true
+  load_format: auto
+  mode: async
+  n: 2
+  tensor_parallel_size: 8
+  expert_parallel_size: 8
+  enable_expert_parallel: true
+  lora_fast_sync: false
+  cuda_graph_max_bs: 1
+actor:
+  freeze_vision_tower: false
+  fsdp_strategy: fsdp
+  learning_rate: 3.0e-05
+  optimizer_offload: false
+  param_offload: false
+  ppo_micro_batch_size_per_gpu: 4
+  ppo_mini_batch_size: 16
+algorithm:
+  kl_loss_coef: 0.001
+  use_kl_loss: true
+reward:
+  name: compute_score
+  path: src/grpo_library/rewards/math.py
+training:
+  log_val_generations: 1
+  max_steps: 2
+  output_dir: outputs/gemma4-26b-ep8-default-sync-verify
+  save_freq: 2
+  test_freq: -1
+  total_epochs: 2
+  val_before_train: false
+distributed:
+  n_gpus_per_node: 8
+  nccl_timeout: 1200
+  nnodes: 1
+logging:
+  wandb_enabled: false

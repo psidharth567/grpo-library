@@ -1,0 +1,57 @@
+version: 1
+run_name: qwen3-8b-fast-sync
+model:
+  name: qwen3-8b
+  path: null
+  cache_dir: .cache/huggingface
+  trust_remote_code: false
+data:
+  cache_dir: .cache/prepared
+  max_prompt_length: 256
+  max_response_length: 256
+  train_batch_size: 8
+lora:
+  rank: 32
+  alpha: 64
+  target_modules: all-linear-and-embedding
+  merge: false
+  sync_mode: fast
+rollout:
+  engine: sglang
+  mode: async
+  tensor_parallel_size: 2
+  gpu_memory_utilization: 0.7
+  n: 2
+  enforce_eager: false
+  layered_summon: false
+  load_format: auto
+  attention_backend: triton
+  cuda_graph_max_bs: 1
+  lora_fast_sync: true
+algorithm:
+  use_kl_loss: true
+  kl_loss_coef: 0.001
+actor:
+  learning_rate: 3.0e-05
+  ppo_mini_batch_size: 16
+  ppo_micro_batch_size_per_gpu: 4
+  param_offload: false
+  optimizer_offload: false
+  fsdp_strategy: fsdp
+reward:
+  path: src/grpo_library/rewards/math.py
+  name: compute_score
+training:
+  output_dir: outputs/qwen3-8b-fast-sync
+  total_epochs: 10
+  save_freq: 1
+  test_freq: 1
+  val_before_train: false
+  log_val_generations: 1
+  max_steps: 2
+distributed:
+  nnodes: 1
+  n_gpus_per_node: 8
+  nccl_timeout: 1200
+logging:
+  wandb_enabled: false

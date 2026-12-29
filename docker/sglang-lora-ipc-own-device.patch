@@ -1,0 +1,87 @@
+--- a/sglang/srt/managers/tp_worker.py
++++ b/sglang/srt/managers/tp_worker.py
+@@ -16,7 +16,9 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from abc import ABC, abstractmethod
++from contextlib import contextmanager
+ from typing import TYPE_CHECKING, List, Optional, Tuple
+ 
+ import torch
+@@ -60,6 +62,42 @@
+ logger = logging.getLogger(__name__)
+ 
+ 
++@contextmanager
++def _ipc_tensors_on_current_device():
++    """Open CUDA-IPC tensors in this process's device context, not the sender's.
++
++    A LoRA payload is serialized once by the trainer next to TP rank 0 and read by every TP
++    rank, so each tensor names the sender's device. torch's rebuild_cuda_tensor opens it on
++    that device, which creates a CUDA context (~0.6 GiB) on the sender's GPU in every other
++    TP rank. cudaIpcOpenMemHandle can map it into the current context instead (torch passes
++    cudaIpcMemLazyEnablePeerAccess); fall back to the sender's device if that fails.
++    Disable with GRPO_LORA_IPC_OWN_DEVICE=0.
++    """
++    if os.environ.get("GRPO_LORA_IPC_OWN_DEVICE", "1") == "0" or not torch.cuda.is_available():
++        yield
++        return
++    from torch.multiprocessing import reductions
++
++    monkey_patch_torch_reductions()  # idempotent; installs _rebuild_cuda_tensor_original
++    orig = reductions._rebuild_cuda_tensor_original
++    cur = torch.cuda.current_device()
++
++    def rebuild(*args):
++        # args[6] is storage_device (see patch_torch._REDUCE_TENSOR_ARG_DEVICE_INDEX)
++        if args[6] == cur:
++            return orig(*args)
++        try:
++            return orig(*args[:6], cur, *args[7:])
++        except Exception:
++            return orig(*args)
++
++    reductions._rebuild_cuda_tensor_original = rebuild
++    try:
++        yield
++    finally:
++        reductions._rebuild_cuda_tensor_original = orig
++
++
+ class BaseTpWorker(ABC):
+     @abstractmethod
+     def forward_batch_generation(self, forward_batch: ForwardBatch):
+@@ -190,17 +228,20 @@
+     ):
+         # The LoRA code handles TP sharding internally using slice_lora_a_weights
+         # and slice_lora_b_weights methods (see lora/layers.py:46-49, mem_pool.py:437-440).
+-        if recv_req.load_format == "flattened_bucket":
+-            flattened_data = MultiprocessingSerializer.deserialize(
+-                recv_req.serialized_tensors
+-            )
+-            bucket = FlattenedTensorBucket(
+-                flattened_tensor=flattened_data["flattened_tensor"],
+-                metadata=flattened_data["metadata"],
+-            )
+-            tensors = dict(bucket.reconstruct_tensors())
+-        else:
+-            tensors = MultiprocessingSerializer.deserialize(recv_req.serialized_tensors)
++        with _ipc_tensors_on_current_device():
++            if recv_req.load_format == "flattened_bucket":
++                flattened_data = MultiprocessingSerializer.deserialize(
++                    recv_req.serialized_tensors
++                )
++                bucket = FlattenedTensorBucket(
++                    flattened_tensor=flattened_data["flattened_tensor"],
++                    metadata=flattened_data["metadata"],
++                )
++                tensors = dict(bucket.reconstruct_tensors())
++            else:
++                tensors = MultiprocessingSerializer.deserialize(
++                    recv_req.serialized_tensors
++                )
+         result = self.model_runner.load_lora_adapter_from_tensors(
+             recv_req.to_ref(),
+             tensors,

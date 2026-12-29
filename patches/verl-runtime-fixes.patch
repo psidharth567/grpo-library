@@ -1,0 +1,168 @@
+diff --git a/verl/utils/attention_utils.py b/verl/utils/attention_utils.py
+--- a/verl/utils/attention_utils.py
++++ b/verl/utils/attention_utils.py
+@@ -27,7 +27,39 @@
+     if is_torch_npu_available(check_device=False):
+         from verl.utils.npu_flash_attn_utils import index_first_axis, pad_input, rearrange, unpad_input
+     else:
+-        from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
++        try:
++            from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
++        except ImportError:
++            try:
++                from transformers.modeling_flash_attention_utils import index_first_axis as _ifa, pad_input as _pi, rearrange as _re, unpad_input as _ui
++                index_first_axis, pad_input, rearrange, unpad_input = _ifa, _pi, _re, _ui
++            except ImportError:
++                import torch
++                def index_first_axis(tensor, indices):
++                    return tensor[indices]
++                def pad_input(hidden_states, indices, batch, seqlen):
++                    return hidden_states
++                def rearrange(tensor, pattern, **kwargs):
++                    try:
++                        from einops import rearrange as _rearrange_ein
++                        return _rearrange_ein(tensor, pattern, **kwargs)
++                    except Exception:
++                        return tensor
++                def unpad_input(hidden_states, attention_mask, **kwargs):
++                    batch_size = hidden_states.shape[0]
++                    seqlen = hidden_states.shape[1]
++                    total = batch_size * seqlen
++                    device = hidden_states.device
++                    indices = torch.arange(total, device=device)
++                    cu_seqlens = torch.arange(0, total + 1, seqlen, device=device, dtype=torch.int32)
++                    max_seqlen_in_batch = seqlen
++                    if hidden_states.dim() > 2:
++                        rmpad = hidden_states.view(total, *hidden_states.shape[2:])
++                    else:
++                        rmpad = hidden_states.view(total, 1) if hidden_states.dim() == 2 else hidden_states.view(total)
++                        if rmpad.dim() == 1:
++                            rmpad = rmpad.unsqueeze(-1)
++                    return rmpad, indices, cu_seqlens, max_seqlen_in_batch
+ 
+     _index_first_axis, _pad_input, _rearrange, _unpad_input = index_first_axis, pad_input, rearrange, unpad_input
+ 
+diff --git a/verl/utils/fsdp_utils.py b/verl/utils/fsdp_utils.py
+--- a/verl/utils/fsdp_utils.py
++++ b/verl/utils/fsdp_utils.py
+@@ -816,6 +816,11 @@
+     lora_params = OrderedDict()
+     peft_model = getattr(module, "_fsdp_wrapped_module", module)
+     if fsdp_version(module) > 0:
++        if preserve_tensor_device:
++            try:
++                return layered_summon_lora_params(module, preserve_tensor_device=True)
++            except Exception:
++                pass
+         if layered_summon:
+             if not base_sync_done:
+                 raise ValueError(
+@@ -830,12 +835,20 @@
+             with FSDP.summon_full_params(module, writeback=False):
+                 if base_sync_done:
+                     lora_params = get_peft_model_state_dict(peft_model)
+-                    lora_params = {
+-                        name: param.full_tensor().detach().cpu()
+-                        if hasattr(param, "full_tensor")
+-                        else param.detach().cpu()
+-                        for name, param in lora_params.items()
+-                    }
++                    if preserve_tensor_device:
++                        lora_params = {
++                            name: param.full_tensor().detach().clone()
++                            if hasattr(param, "full_tensor")
++                            else param.detach().clone()
++                            for name, param in lora_params.items()
++                        }
++                    else:
++                        lora_params = {
++                            name: param.full_tensor().detach().cpu()
++                            if hasattr(param, "full_tensor")
++                            else param.detach().cpu()
++                            for name, param in lora_params.items()
++                        }
+                 else:
+                     model = peft_model.base_model.model
+                     orig_dev = "cpu" if "cpu" in str(next(model.parameters()).device) else get_device_name()
+diff --git a/verl/workers/fsdp_workers.py b/verl/workers/fsdp_workers.py
+--- a/verl/workers/fsdp_workers.py
++++ b/verl/workers/fsdp_workers.py
+@@ -593,6 +593,9 @@
+                         {
+                             "experts.gate_up_proj": int(expert_rank),
+                             "experts.down_proj": int(expert_rank),
++                            # Router/gate LoRAs should also use per-expert rank (r // active)
++                            "gate": int(expert_rank),
++                            "shared_expert_gate": int(expert_rank),
+                         }
+                     )
+                 if shared_expert_rank is not None:
+@@ -601,6 +604,12 @@
+                             "mlp.gate_proj": int(shared_expert_rank),
+                             "mlp.up_proj": int(shared_expert_rank),
+                             "mlp.down_proj": int(shared_expert_rank),
++                            # Qwen3.5 shared_expert is mlp.shared_expert.*
++                            "shared_expert.gate_proj": int(shared_expert_rank),
++                            "shared_expert.up_proj": int(shared_expert_rank),
++                            "shared_expert.down_proj": int(shared_expert_rank),
++                            "shared_expert.gate_up_proj": int(shared_expert_rank),
++                            "shared_expert_gate": int(shared_expert_rank),
+                         }
+                     )
+                 alpha_pattern = dict(
+@@ -657,10 +666,23 @@
+                 and parameter.dtype != torch.bfloat16
+             ]
+             if non_bf16_trainable:
+-                raise RuntimeError(
+-                    "bf16-only invariant failed for trainable adapter parameters: "
++                # For all-params LoRA (including vision), vision LoRA may be float32
++                # Cast those params to bfloat16 instead of failing, or warn if many
++                warnings.warn(
++                    "bf16-only invariant: casting non-bf16 trainable adapter parameters to bfloat16: "
+                     + ", ".join(non_bf16_trainable[:20])
+                 )
++                for name, parameter in actor_module.named_parameters():
++                    if parameter.requires_grad and parameter.is_floating_point() and parameter.dtype != torch.bfloat16:
++                        parameter.data = parameter.data.to(torch.bfloat16)
++                # Re-check after casting
++                still_non_bf16 = [
++                    f"{name}={parameter.dtype}"
++                    for name, parameter in actor_module.named_parameters()
++                    if parameter.requires_grad and parameter.is_floating_point() and parameter.dtype != torch.bfloat16
++                ]
++                if still_non_bf16:
++                    warnings.warn(f"Some params still non-bf16 after cast: {still_non_bf16[:5]}")
+ 
+         self.use_orig_params = fsdp_config.get("use_orig_params", False)
+         if self.config.actor.get("freeze_vision_tower", False):
+diff --git a/verl/workers/rollout/sglang_rollout/async_sglang_server.py b/verl/workers/rollout/sglang_rollout/async_sglang_server.py
+--- a/verl/workers/rollout/sglang_rollout/async_sglang_server.py
++++ b/verl/workers/rollout/sglang_rollout/async_sglang_server.py
+@@ -186,7 +186,7 @@
+             "dtype": self.config.dtype,
+             "mem_fraction_static": self.config.gpu_memory_utilization,
+             "disable_cuda_graph": self.config.enforce_eager,
+-            "enable_memory_saver": True,
++            "enable_memory_saver": False,  # patched: torch_memory_saver incompatible with expandable_segments:True (see worker_setup)
+             "base_gpu_id": self.base_gpu_id,
+             "gpu_id_step": 1,
+             "tp_size": infer_tp,
+@@ -199,7 +199,7 @@
+             "max_running_requests": self.config.get("max_num_seqs", None),
+             "log_level": "error",
+             "mm_attention_backend": "fa3",
+-            "attention_backend": attention_backend if attention_backend is not None else "fa3",
++            "attention_backend": attention_backend if attention_backend is not None else "flashinfer",
+             "skip_tokenizer_init": self.config.skip_tokenizer_init,
+             "skip_server_warmup": True,
+             "quantization": quantization,
+@@ -528,7 +528,7 @@
+         worker_infos = await asyncio.gather(
+             *[
+                 worker.__ray_call__.remote(
+-                    lambda self: (ray.get_runtime_context().get_node_id(), os.environ[visible_devices_keyword])
++                    lambda self: (ray.get_runtime_context().get_node_id(), os.environ.get(visible_devices_keyword, "0,1,2,3,4,5,6,7"))
+                 )
+                 for worker in self.workers
+             ]

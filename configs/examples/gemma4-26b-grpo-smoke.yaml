@@ -1,0 +1,60 @@
+version: 1
+run_name: gemma4-26b-grpo-smoke
+model:
+  name: gemma4-26b-a4b-it
+  cache_dir: .cache/huggingface
+  trust_remote_code: true
+data:
+  cache_dir: .cache/prepared
+  max_prompt_length: 256
+  max_response_length: 256
+  train_batch_size: 8
+lora:
+  rank: 32
+  alpha: 64
+  target_modules: all-linear-and-embedding
+  merge: false
+  sync_mode: fast
+  expert_rank: 4
+  shared_expert_rank: 4
+  ensure_weight_tying: false
+rollout:
+  engine: sglang
+  mode: async
+  tensor_parallel_size: 8
+  gpu_memory_utilization: 0.55
+  n: 2
+  enforce_eager: false
+  layered_summon: false
+  load_format: auto
+  attention_backend: triton
+  cuda_graph_max_bs: 8
+  lora_fast_sync: true
+algorithm:
+  use_kl_loss: true
+  kl_loss_coef: 0.001
+actor:
+  learning_rate: 3.0e-05
+  ppo_mini_batch_size: 16
+  ppo_micro_batch_size_per_gpu: 4
+  param_offload: false
+  optimizer_offload: false
+  fsdp_strategy: fsdp
+  freeze_vision_tower: false
+reward:
+  path: src/grpo_library/rewards/math.py
+  name: compute_score
+training:
+  output_dir: outputs/gemma4-26b-grpo-smoke
+  total_epochs: 2
+  save_freq: 1
+  test_freq: -1
+  val_before_train: false
+  log_val_generations: 1
+  max_steps: 2
+distributed:
+  nnodes: 1
+  n_gpus_per_node: 8
+  nccl_timeout: 1200
+logging:
+  wandb_enabled: false

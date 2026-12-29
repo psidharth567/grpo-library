@@ -1,0 +1,27 @@
+diff --git a/sglang/srt/mem_cache/swa_memory_pool.py b/sglang/srt/mem_cache/swa_memory_pool.py
+index cf73da3..4e0cd9e 100644
+--- a/sglang/srt/mem_cache/swa_memory_pool.py
++++ b/sglang/srt/mem_cache/swa_memory_pool.py
+@@ -59,7 +59,9 @@ class SWAKVPool(BaseSWAKVPool):
+         self.layer_transfer_counter = None
+ 
+         kwargs["page_size"] = page_size
+-        kwargs["enable_memory_saver"] = False
++        # grpo: honour the caller's memory-saver flag (default off, as before). Hard-coded False kept
++        # hybrid-SWA KV outside torch_memory_saver, so release_memory_occupation freed nothing (Gemma4).
++        kwargs["enable_memory_saver"] = kwargs.get("enable_memory_saver", False)
+         kwargs["head_num"] = head_num
+         kwargs["head_dim"] = head_dim
+         kwargs["device"] = device
+diff --git a/sglang/srt/model_executor/model_runner_kv_cache_mixin.py b/sglang/srt/model_executor/model_runner_kv_cache_mixin.py
+index 1098b10..3d11156 100644
+--- a/sglang/srt/model_executor/model_runner_kv_cache_mixin.py
++++ b/sglang/srt/model_executor/model_runner_kv_cache_mixin.py
+@@ -577,6 +577,7 @@ class ModelRunnerKVCacheMixin:
+                     full_attention_layer_ids=self.model_config.full_attention_layer_ids,
+                     enable_kvcache_transpose=False,
+                     device=self.device,
++                    enable_memory_saver=self.server_args.enable_memory_saver,
+                     **kwargs,
+                 )
+             elif config := self.mambaish_config:

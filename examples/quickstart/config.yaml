@@ -1,0 +1,27 @@
+# Run from the repo root:  scripts/run.sh examples/quickstart/config.yaml
+version: 1
+run_name: quickstart
+model:
+  name: qwen3-8b
+data:
+  path: examples/quickstart/train.jsonl   # {"prompt": ..., "answer": ...} per line
+  system_prompt: "Think step by step. Put the final answer in \\boxed{}."
+  max_prompt_length: 256
+  max_response_length: 1024
+  train_batch_size: 32                    # prompts per step
+reward:
+  path: examples/quickstart/reward.py
+rollout:
+  n: 8                                    # samples per prompt
+  tensor_parallel_size: 4
+  gpu_memory_utilization: 0.35
+lora: {rank: 32, alpha: 64}
+actor:
+  learning_rate: 3.0e-5
+  ppo_mini_batch_size: 32
+  enable_gradient_checkpointing: true
+training:
+  output_dir: outputs/quickstart
+  total_epochs: 10
+  max_steps: 20
+  save_freq: 10

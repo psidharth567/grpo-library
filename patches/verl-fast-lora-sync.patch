@@ -1,0 +1,152 @@
+diff --git a/verl/utils/fsdp_utils.py b/verl/utils/fsdp_utils.py
+index 34f24adf..b1afc0d4 100644
+--- a/verl/utils/fsdp_utils.py
++++ b/verl/utils/fsdp_utils.py
+@@ -128,10 +128,17 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False):
+         transformer_cls_to_wrap = set()
+         for layer_class in fsdp_transformer_layer_cls_to_wrap:
+             transformer_cls = get_module_class_from_name(module, layer_class)
+-            if transformer_cls is None:
+-                raise Exception("Could not find the transformer layer class to wrap in the model.")
+-            else:
++            if transformer_cls is not None:
+                 transformer_cls_to_wrap.add(transformer_cls)
++        # Multimodal model classes can advertise optional no-split modules
++        # (for example an audio block) that are absent from a text+vision
++        # checkpoint. Wrap every class that is actually instantiated, and
++        # fail only when the registry found no usable transformer layer.
++        if not transformer_cls_to_wrap:
++            raise Exception(
++                "Could not find any configured transformer layer class to "
++                "wrap in the model."
++            )
+ 
+         transformer_policy = functools.partial(
+             transformer_auto_wrap_policy,
+diff --git a/verl/workers/config/model.py b/verl/workers/config/model.py
+index 581132e3..d02be937 100644
+--- a/verl/workers/config/model.py
++++ b/verl/workers/config/model.py
+@@ -115,6 +115,9 @@ class HFModelConfig(BaseConfig):
+     enable_activation_offload: bool = False
+ 
+     use_remove_padding: bool = True
++    use_torch_compile: bool = False
++    torch_compile_mode: str = "default"
++    torch_compile_dynamic: bool = True
+ 
+     # TODO: unify fsdp and megatron lora config
+     # fsdp lora related. We may setup a separate config later
+diff --git a/verl/workers/fsdp_workers.py b/verl/workers/fsdp_workers.py
+index 3c6c4076..262e5909 100644
+--- a/verl/workers/fsdp_workers.py
++++ b/verl/workers/fsdp_workers.py
+@@ -828,6 +828,16 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+         self.base_sync_done: bool = "dummy" not in self.config.rollout.load_format
+         self.layered_summon = self.config.rollout.get("layered_summon", False)
+         self.peft_merge: bool = model_config.lora.get("merge", False)
++        if self._is_lora and not self.peft_merge:
++            # Adapter-only synchronization needs the base model to remain
++            # resident while training releases KV cache. sleep_level=2 would
++            # destroy the base weights and force a full resend every step.
++            self.rollout.sleep_level = 1
++            if self.rank == 0:
++                print(
++                    "SGLang adapter mode: sleep_level=1 "
++                    "(keep base weights, release KV cache)"
++                )
+ 
+         # 5. switch to trainer mode
+         # NOTE: It's critical that hybrid engine in trainer mode initially to load checkpoint.
+diff --git a/verl/workers/rollout/sglang_rollout/async_sglang_server.py b/verl/workers/rollout/sglang_rollout/async_sglang_server.py
+index 2c45266c..7d836c82 100644
+--- a/verl/workers/rollout/sglang_rollout/async_sglang_server.py
++++ b/verl/workers/rollout/sglang_rollout/async_sglang_server.py
+@@ -214,11 +214,17 @@ class SGLangHttpServer:
+             self.model_config.lora_rank > 0
+             and not self.model_config.lora.get("merge", False)
+         ):
++            lora_target_modules = self.model_config.target_modules
++            if lora_target_modules in ("all-linear-and-embedding", "all-linear"):
++                # SGLang's generic auto-detector uses "all" and includes
++                # embeddings/lm_head. Keep the richer PEFT-side sentinel
++                # out of the inference server's target parser.
++                lora_target_modules = ["all"]
+             args.update(
+                 {
+                     "enable_lora": True,
+                     "max_lora_rank": self.model_config.lora_rank,
+-                    "lora_target_modules": self.model_config.target_modules,
++                    "lora_target_modules": lora_target_modules,
+                 }
+             )
+         # Only set dist_init_addr for multi-node; for single-node, let SGLang
+diff --git a/verl/workers/rollout/sglang_rollout/http_server_engine.py b/verl/workers/rollout/sglang_rollout/http_server_engine.py
+index 63034857..5c77c012 100644
+--- a/verl/workers/rollout/sglang_rollout/http_server_engine.py
++++ b/verl/workers/rollout/sglang_rollout/http_server_engine.py
+@@ -695,6 +695,14 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
+                             return await _read_async_response(response)
+                     else:
+                         async with session.post(url, json=payload or {}, timeout=timeout) as response:
++                            if response.status >= 400:
++                                error_body = await response.text()
++                                logger.error(
++                                    "HTTP %s for %s: %s",
++                                    response.status,
++                                    endpoint,
++                                    error_body[:2_000],
++                                )
+                             response.raise_for_status()
+                             return await _read_async_response(response)
+ 
+diff --git a/verl/workers/rollout/sglang_rollout/sglang_rollout.py b/verl/workers/rollout/sglang_rollout/sglang_rollout.py
+index 4329bf34..f9f080d3 100644
+--- a/verl/workers/rollout/sglang_rollout/sglang_rollout.py
++++ b/verl/workers/rollout/sglang_rollout/sglang_rollout.py
+@@ -22,8 +22,10 @@ from dataclasses import asdict
+ from typing import Generator
+ 
+ import ray
++import sglang
+ import sglang.srt.entrypoints.engine
+ import torch
++from packaging import version
+ from peft import LoraConfig
+ from sglang.srt.server_args import ServerArgs
+ from sglang.srt.utils import (
+@@ -271,17 +273,28 @@ class ServerAdapter(BaseRollout):
+         peft_config_json = asdict(peft_config)
+         peft_config_json["task_type"] = peft_config_json["task_type"].value
+         peft_config_json["peft_type"] = peft_config_json["peft_type"].value
+-        peft_config_json["target_modules"] = list(peft_config_json["target_modules"])
++        target_modules = peft_config_json["target_modules"]
++        if target_modules == "all-linear-and-embedding":
++            peft_config_json["target_modules"] = "all"
++        elif not isinstance(target_modules, str):
++            peft_config_json["target_modules"] = list(target_modules)
+ 
+         # lora weights
+         processed_weights: dict[str, torch.Tensor] = {
+             name: _preprocess_tensor_for_update_weights(tensor.detach()) for name, tensor in weights
+         }
+ 
+-        infer_tp_size = self.device_mesh["infer_tp"].mesh.size()[0]
+-        serialized_named_tensors = []
+-        for i in range(infer_tp_size):
+-            serialized_tensors = MultiprocessingSerializer.serialize(processed_weights, output_str=True)
+-            serialized_named_tensors.append(serialized_tensors)
++        serialized_tensors = MultiprocessingSerializer.serialize(
++            processed_weights, output_str=True
++        )
++        if version.parse(sglang.__version__) >= version.parse("0.5.12"):
++            # Newer SGLang broadcasts one serialized adapter payload to all TP
++            # ranks. Its request schema rejects the older per-rank list.
++            serialized_named_tensors = serialized_tensors
++        else:
++            infer_tp_size = self.device_mesh["infer_tp"].mesh.size()[0]
++            serialized_named_tensors = [
++                serialized_tensors for _ in range(infer_tp_size)
++            ]
+ 
+         return peft_config_json, serialized_named_tensors

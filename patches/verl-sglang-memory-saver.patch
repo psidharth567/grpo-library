@@ -1,0 +1,117 @@
+diff --git a/verl/workers/rollout/sglang_rollout/async_sglang_server.py b/verl/workers/rollout/sglang_rollout/async_sglang_server.py
+index b2255127..db16caaa 100644
+--- a/verl/workers/rollout/sglang_rollout/async_sglang_server.py
++++ b/verl/workers/rollout/sglang_rollout/async_sglang_server.py
+@@ -60,6 +60,55 @@ logger.setLevel(logging.INFO)
+ 
+ visible_devices_keyword = get_visible_devices_keyword()
+ 
++_ALLOC_CONF_KEYS = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
++
++
++def _grpo_memory_saver_enabled() -> bool:
++    return os.environ.get("GRPO_SGLANG_MEMORY_SAVER", "0").lower().strip() in ("1", "true", "yes")
++
++
++def _strip_expandable_segments(value: str) -> str:
++    parts = [p for p in value.split(",") if p and not p.strip().startswith("expandable_segments")]
++    return ",".join(parts)
++
++
++class _grpo_sglang_child_env:
++    """Temporarily drop ``expandable_segments`` from the allocator env.
++
++    SGLang spawns its scheduler processes with ``multiprocessing`` and they
++    inherit ``os.environ`` at spawn time. torch_memory_saver (needed to release
++    KV cache between rollout and training) refuses to run under
++    ``expandable_segments:True``, which the FSDP trainer needs for its own
++    fragmentation issues. Scoping the flag to the trainer process only lets
++    both coexist. No-op unless memory saver is enabled.
++    """
++
++    def __init__(self, enabled: bool) -> None:
++        self.enabled = enabled
++        self._saved: dict[str, str] = {}
++
++    def __enter__(self):
++        if not self.enabled:
++            return self
++        for key in _ALLOC_CONF_KEYS:
++            value = os.environ.get(key)
++            if value is None or "expandable_segments" not in value:
++                continue
++            self._saved[key] = value
++            stripped = _strip_expandable_segments(value)
++            if stripped:
++                os.environ[key] = stripped
++            else:
++                os.environ.pop(key, None)
++        if self._saved:
++            logger.info("SGLang child env: dropped expandable_segments from %s for memory saver", sorted(self._saved))
++        return self
++
++    def __exit__(self, *exc):
++        for key, value in self._saved.items():
++            os.environ[key] = value
++        return False
++
+ 
+ class SGLangHttpServer:
+     """SGLang http server in single node, this is equivalent to launch server with command line:
+@@ -186,7 +235,11 @@ class SGLangHttpServer:
+             "dtype": self.config.dtype,
+             "mem_fraction_static": self.config.gpu_memory_utilization,
+             "disable_cuda_graph": self.config.enforce_eager,
+-            "enable_memory_saver": False,  # patched: torch_memory_saver incompatible with expandable_segments:True (see worker_setup)
++            # torch_memory_saver is incompatible with expandable_segments:True (worker_setup sets it
++            # for the FSDP trainer). GRPO_SGLANG_MEMORY_SAVER=1 re-enables it and strips the allocator
++            # flag from the env seen by SGLang's spawned scheduler processes only (see below), so KV
++            # cache is actually released during training instead of statically partitioning the GPU.
++            "enable_memory_saver": _grpo_memory_saver_enabled(),
+             "base_gpu_id": self.base_gpu_id,
+             "gpu_id_step": 1,
+             "tp_size": infer_tp,
+@@ -284,6 +337,24 @@ class SGLangHttpServer:
+         sglang.srt.entrypoints.engine._set_envs_and_config = _set_envs_and_config
+         os.environ["SGLANG_BLOCK_NONZERO_RANK_CHILDREN"] = "0"
+         server_args = ServerArgs(**args)
++        with _grpo_sglang_child_env(args["enable_memory_saver"]):
++            self._grpo_launch_sglang_subprocesses(server_args)
++
++        # In multi-node cases, non-zero rank nodes should not launch http server.
++        if self.node_rank > 0:
++            return
++
++        set_global_state(
++            _GlobalState(
++                tokenizer_manager=self.tokenizer_manager,
++                template_manager=self.template_manager,
++                scheduler_info=self.scheduler_info,
++            )
++        )
++        await self._grpo_launch_http_server(server_args)
++
++    def _grpo_launch_sglang_subprocesses(self, server_args):
++        """Spawn SGLang tokenizer/scheduler/detokenizer processes (env-scoped by caller)."""
+         if _launch_subprocesses is None:
+             (
+                 self.tokenizer_manager,
+@@ -312,17 +383,7 @@ class SGLangHttpServer:
+                 server_args=server_args
+             )
+ 
+-        # In multi-node cases, non-zero rank nodes should not launch http server.
+-        if self.node_rank > 0:
+-            return
+-
+-        set_global_state(
+-            _GlobalState(
+-                tokenizer_manager=self.tokenizer_manager,
+-                template_manager=self.template_manager,
+-                scheduler_info=self.scheduler_info,
+-            )
+-        )
++    async def _grpo_launch_http_server(self, server_args):
+         app.is_single_tokenizer_mode = True
+ 
+         # Set warmup_thread_{kw}args to avoid AttributeError in lifespan function
